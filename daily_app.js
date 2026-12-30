@@ -183,6 +183,7 @@ function showIntro() {
     consentRow.style.display = "";
     const check = $("#consent-check");
     check.checked = false;
+    check.disabled = false;
     $("#consent-start").disabled = true;
     check.addEventListener("change", () => { $("#consent-start").disabled = !check.checked; });
   }
@@ -191,11 +192,14 @@ function showIntro() {
 
 async function startToday() {
   $("#consent-start").disabled = true;
+  $("#consent-check").disabled = true;
+  $("#save-warning").textContent = "";
   try {
     await enableSaving();
   } catch {
     $("#save-warning").textContent = "Could not enable encrypted saving. Check your connection and browser storage.";
-    $("#consent-start").disabled = false;
+    $("#consent-check").disabled = false;
+    $("#consent-start").disabled = !isSaving() && !$("#consent-check").checked;
     return;
   }
   const saved = loadToday();
@@ -497,13 +501,8 @@ function bootstrap() {
     renderResults(todaysRecord, history);
     return;
   }
-  const inProgress = loadToday();
-  if (inProgress && isSaving()) {
-    state.date = today;
-    startToday();
-    return;
-  }
   showIntro();
+  if (loadToday() && isSaving()) startToday();
 }
 
 bootstrap();

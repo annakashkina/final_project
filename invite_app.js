@@ -33,6 +33,8 @@ if (!code) {
   start.disabled = true;
   status.textContent = "This invite link is invalid.";
 } else {
+  check.disabled = false;
+  start.disabled = !check.checked;
   check.addEventListener("change", () => { start.disabled = !check.checked; });
   start.addEventListener("click", async () => {
     start.disabled = true;

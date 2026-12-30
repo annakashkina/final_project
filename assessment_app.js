@@ -231,10 +231,13 @@ const consentStart = $("#consent-start");
 consentCheck.addEventListener("change", () => { consentStart.disabled = !consentCheck.checked; });
 async function startAssessment() {
   consentStart.disabled = true;
+  consentCheck.disabled = true;
+  $("#save-warning").textContent = "";
   try {
     await enableSaving();
   } catch {
     $("#save-warning").textContent = "Could not enable encrypted saving. Check your connection and browser storage.";
+    consentCheck.disabled = false;
     consentStart.disabled = !consentCheck.checked;
     return;
   }
@@ -298,6 +301,8 @@ if (alreadyDone) {
     : "Welcome back! This is the <strong>post-test</strong> \u2014 8 questions to see how your understanding has grown. Same format as before.<br><br>Your server record is encrypted. Only this browser can open it.";
   $("#consent-heading").textContent = `Comprehension Test \u2014 ${phaseTitle}`;
   $("#consent-desc").innerHTML = phaseDesc;
+  consentCheck.disabled = false;
+  consentStart.disabled = !consentCheck.checked;
 }
 
 // --- Quiz logic ---

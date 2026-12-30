@@ -856,7 +856,6 @@ async function toggleSaving(on) {
   } catch {
     warning.textContent = "Could not enable encrypted saving. Use the original browser with storage enabled on HTTPS or localhost.";
   } finally {
-    check.disabled = false;
     renderSaveToggle();
   }
 }
@@ -900,6 +899,7 @@ function renderSaveToggle() {
   const check = $("#save-check");
   const info = $("#save-info");
   if (!check || !info) return;
+  check.disabled = false;
   check.checked = mode === "saving";
   if (mode === "ephemeral") {
     info.classList.add("hidden");
