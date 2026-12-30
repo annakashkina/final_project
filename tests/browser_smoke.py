@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import threading
+import traceback
 from pathlib import Path
 from unittest.mock import patch
 
@@ -15,11 +16,23 @@ import serve
 from tools.read_feedback import read_feedback
 
 
+def report_failure(message):
+    if os.environ.get("GITHUB_ACTIONS"):
+        detail = str(message).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        print(f"::error file=tests/browser_smoke.py::{detail[:2000]}")
+
+
 def exercise(page, url, directory, owner):
     errors = []
-    page.on("pageerror", lambda error: errors.append(str(error)))
+    def on_error(error):
+        errors.append(str(error))
+        report_failure(error)
+
+    page.on("pageerror", on_error)
     page.set_default_timeout(15000)
     page.goto(url + "/default")
+    # The page imports its lesson catalog asynchronously before wiring up controls.
+    page.wait_for_selector("#lesson-grid .card")
     expect(page.locator("#save-check")).not_to_be_checked()
     mode = page.evaluate("async () => (await (await import('./progress.js')).apiHeaders())['X-Mode']")
     assert mode == "private" and not list(directory.glob("*.jsonl"))
@@ -88,6 +101,7 @@ def exercise(page, url, directory, owner):
         page.locator("#consent-start").click()
     assert response.value.ok
     page.wait_for_url(url + "/c-fundamentals")
+    page.wait_for_selector("#lesson-grid .card")
     expect(page.locator("#delete-btn")).to_be_visible()
     assert page.evaluate("localStorage.codeprobe_uid") == uid
 
@@ -128,4 +142,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        frame = next(f for f in reversed(traceback.extract_tb(exc.__traceback__)) if f.filename == __file__)
+        report_failure(f"Line {frame.lineno}, {frame.line} — {exc}")
+        raise
