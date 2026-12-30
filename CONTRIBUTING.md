@@ -4,7 +4,7 @@
 
 The project uses a lightweight trunk-based flow:
 
-- **`main`** is the trunk. It is always deployable — every commit on `main` must pass the full test suite (`python3 -m pytest tests/`, runs in under a second).
+- **`main`** is the trunk. It is always deployable — every commit on `main` must pass the full test suite (`python3 -m pytest tests/`).
 - **Feature branches** are created from `main` for any change larger than a trivial fix, and merged back via pull request (or fast-forward merge for solo work) once tests pass.
 - Branches are short-lived: merge within days, not weeks, to minimize conflicts. Rebase on `main` before merging if the branch has drifted.
 
@@ -35,7 +35,7 @@ than many fragmentary ones.
 
 ## Code Style
 
-- **Python:** stdlib only for the core server (`serve.py`) — adding a pip dependency to the core is an architectural decision, not a convenience. Follow the existing single-file structure and naming.
+- **Python** uses the standard library for HTTP and file handling. Use the `cryptography` package in `records.py` for encryption. Keep private keys out of the server and review any additional runtime dependencies.
 - **JavaScript:** vanilla ES6 modules, no build step, no framework. Escape all user- and LLM-provided content before rendering.
 - **Lessons:** follow the schema in README ("Writing lessons"); keep lesson code short and readable — no walls of text.
 - Match the surrounding code's comment density: comments explain constraints the code can't show, not what the next line does.
@@ -43,8 +43,9 @@ than many fragmentary ones.
 ## Tests
 
 ```bash
-python3 -m pytest tests/ -v              # full suite (Python + JS)
+python3 -m pip install -r requirements.txt pytest
+python3 -m pytest tests/ -v              # Python + JS with Node 24
 python3 tests/test_frontend_runner.py    # JS suite alone
 ```
 
-Tests run against temp directories and a stubbed LLM — they must never touch `data/` or make network calls.
+Tests use temporary directories and a stubbed LLM. Keep them isolated from `data/`, real credentials and external services. See the README for the Chromium integration test.

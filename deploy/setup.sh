@@ -23,12 +23,10 @@ curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmo
 curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | tee /etc/apt/sources.list.d/caddy-stable.list
 apt update && apt install -y caddy
 
-echo "==> Install Python ML dependencies"
+echo "==> Install Python dependencies"
 apt install -y python3-pip
-# Runtime only needs numpy + lightgbm. scipy is pulled in transitively by
-# lightgbm and is fine. scikit-learn was previously installed for the old
-# GBM_conservative classifier — no longer used.
-pip3 install --break-system-packages numpy lightgbm
+# The optional line validator uses numpy and lightgbm.
+pip3 install --break-system-packages -r /opt/codeprobe/requirements.txt numpy lightgbm
 
 echo "==> Create app user"
 id codeprobe &>/dev/null || useradd --system --create-home --home-dir /opt/codeprobe --shell /usr/sbin/nologin codeprobe
@@ -78,7 +76,7 @@ $DOMAIN {
     # Defense-in-depth: block access to server-side files even if the
     # Python handler regresses. Paths that must never be served publicly.
     @forbidden {
-        path /.env /.env.* /.token_secret
+        path /.env /.env.* /.token_secret /token *.pem *.key
         path /data /data/*
         path /deploy /deploy/*
         path /__pycache__/*

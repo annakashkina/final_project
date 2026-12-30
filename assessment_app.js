@@ -4,55 +4,7 @@ import { recommendLesson } from "./assessment_recommend.js";
 const formA = await import("./assessment_pre.js");
 const formB = await import("./assessment_post.js");
 
-// --- Privacy / auth (mirrored from app.js for standalone use) ---
-function getPrivacyMode() {
-  const v = localStorage.getItem("codeprobe_privacy");
-  if (v === "saving" || v === "paused") return v;
-  return "ephemeral";
-}
-
-let _sessionUID = null;
-function getUID() {
-  const stored = localStorage.getItem("codeprobe_uid");
-  if (stored) return stored;
-  if (!_sessionUID) _sessionUID = crypto.randomUUID();
-  return _sessionUID;
-}
-
-let _memToken = null;
-function getToken() { return localStorage.getItem("codeprobe_token") || _memToken; }
-function storeToken(tok) {
-  if (localStorage.getItem("codeprobe_uid")) localStorage.setItem("codeprobe_token", tok);
-  else _memToken = tok;
-}
-
-async function ensureToken() {
-  let tok = getToken();
-  if (tok) return tok;
-  const resp = await fetch("/api/register", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "X-UID": getUID() },
-  });
-  if (!resp.ok) throw new Error("register failed");
-  const data = await resp.json();
-  storeToken(data.token);
-  return data.token;
-}
-
-async function apiHeaders() {
-  const token = await ensureToken();
-  return {
-    "Content-Type": "application/json",
-    "X-UID": getUID(),
-    "X-Token": token,
-    "X-Mode": "saving",
-  };
-}
-
-function track(type, data = {}) {
-  const body = JSON.stringify({ type, ...data, ts: Date.now() });
-  apiHeaders().then(h => fetch("/api/event", { method: "POST", headers: h, body })).catch(() => {});
-}
+import { getUID, apiHeaders, enableSaving, isSaving, track } from "./progress.js";
 
 async function gradeAnswer(code, question, answer) {
   const h = await apiHeaders();
@@ -85,7 +37,7 @@ FEEDBACK: [one brief encouraging sentence]`,
     headers: h,
     body: JSON.stringify({ messages, expect_short: true }),
   });
-  if (!resp.ok) return { score: null, feedback: "Grading unavailable \u2014 your answer was recorded.", raw: null };
+  if (!resp.ok) return { score: null, feedback: "Grading unavailable. Your answer is saved locally.", raw: null };
   const data = await resp.json();
   const raw = data.reply || "";
   const scoreMatch = raw.match(/SCORE:\s*(\d)/);
@@ -227,12 +179,6 @@ const state = {
   answered: false,
 };
 
-function enableSavingForAssessment() {
-  const uid = getUID();
-  localStorage.setItem("codeprobe_uid", uid);
-  localStorage.setItem("codeprobe_privacy", "saving");
-}
-
 // --- Session persistence ---
 const sessionKey = `codeprobe_assessment_${phase}_session`;
 
@@ -283,10 +229,18 @@ if (phase === "post" && !alreadyDone) {
 const consentCheck = $("#consent-check");
 const consentStart = $("#consent-start");
 consentCheck.addEventListener("change", () => { consentStart.disabled = !consentCheck.checked; });
-consentStart.addEventListener("click", () => {
-  enableSavingForAssessment();
+async function startAssessment() {
+  consentStart.disabled = true;
+  try {
+    await enableSaving();
+  } catch {
+    $("#save-warning").textContent = "Could not enable encrypted saving. Check your connection and browser storage.";
+    consentStart.disabled = !consentCheck.checked;
+    return;
+  }
   initQuiz();
-});
+}
+consentStart.addEventListener("click", startAssessment);
 
 if (alreadyDone) {
   let msg, heading;
@@ -335,14 +289,13 @@ if (alreadyDone) {
       ${timeLockedCTA}
       <a href="/" class="btn-secondary" style="margin-top:10px">Back to codeprobe</a>
     </div>`;
-} else if (loadSession()) {
-  enableSavingForAssessment();
-  initQuiz();
+} else if (isSaving() && loadSession()) {
+  startAssessment();
 } else {
   const phaseTitle = phase === "pre" ? "Pre-test" : "Post-test";
   const phaseDesc = phase === "pre"
-    ? "This is the <strong>pre-test</strong> \u2014 8 short questions about C programming before you start learning. An AI will give you instant feedback on each answer.<br><br>Your responses are recorded anonymously for a study on learning effectiveness. No personal data is collected beyond your anonymous session ID."
-    : "Welcome back! This is the <strong>post-test</strong> \u2014 8 questions to see how your understanding has grown. Same format as before.<br><br>Your responses are recorded anonymously, same as the pre-test.";
+    ? "This is the <strong>pre-test</strong> \u2014 8 short questions about C programming before you start learning. An AI will give you instant feedback on each answer.<br><br>Your server record is encrypted. Only this browser can open it."
+    : "Welcome back! This is the <strong>post-test</strong> \u2014 8 questions to see how your understanding has grown. Same format as before.<br><br>Your server record is encrypted. Only this browser can open it.";
   $("#consent-heading").textContent = `Comprehension Test \u2014 ${phaseTitle}`;
   $("#consent-desc").innerHTML = phaseDesc;
 }
@@ -424,7 +377,7 @@ $("#q-submit").addEventListener("click", async () => {
   try {
     result = await gradeAnswer(q.code, q.question, answer);
   } catch {
-    result = { score: null, feedback: "Grading unavailable \u2014 your answer was recorded.", raw: null };
+    result = { score: null, feedback: "Grading unavailable. Your answer is saved locally.", raw: null };
   }
 
   state.answers.push({
@@ -516,7 +469,7 @@ function finishQuiz() {
   const phaseTitle = phase === "pre" ? "Pre-test" : "Post-test";
   if (phase === "pre") {
     $("#results-score").textContent = "\ud83c\udf89";
-    $("#results-label").textContent = "Part 1 complete \u2014 thank you. Your answers are recorded; you\u2019ll see your full results after part 2.";
+    $("#results-label").textContent = "Part 1 complete \u2014 thank you. You\u2019ll see your full results after part 2.";
     $("#results-list").innerHTML = "";
   } else {
     $("#results-score").textContent = `${total}/${max}`;
@@ -585,4 +538,4 @@ function finishQuiz() {
   $("#results-actions").innerHTML = `<a href="/" class="btn-secondary" style="text-decoration:none;display:inline-block">Back to codeprobe</a>`;
 }
 
-window._debug = { state, questions, finishQuiz, assignment, phase, $, enableSavingForAssessment };
+window._debug = { state, questions, finishQuiz, assignment, phase, $ };

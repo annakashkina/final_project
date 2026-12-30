@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import hashlib
 import http.server
 import hmac
 import json
@@ -7,10 +8,14 @@ import html
 import re
 import secrets
 import threading
-import urllib.request
 import os
 import sys
 import time
+import urllib.request
+from pathlib import Path
+from urllib.parse import unquote
+
+import records
 
 try:
     from validator import fix_line_refs, extract_code_from_messages
@@ -22,7 +27,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # Load .env file if present
 env_path = os.path.join(BASE_DIR, ".env")
-if os.path.exists(env_path):
+if not os.environ.get("CODEPROBE_NO_DOTENV") and os.path.exists(env_path):
     for line in open(env_path):
         line = line.strip()
         if line and not line.startswith("#") and "=" in line:
@@ -34,6 +39,13 @@ LLM_MODEL = os.environ.get("LLM_MODEL") or os.environ.get("GROQ_MODEL", "openai/
 LLM_API_URL = os.environ.get("LLM_API_URL") or os.environ.get("GROQ_URL", "https://api.groq.com/openai/v1/chat/completions")
 DASHBOARD_SECRET = os.environ.get("DASHBOARD_SECRET") or secrets.token_urlsafe(32)
 _DASHBOARD_SECRET_AUTOGEN = not os.environ.get("DASHBOARD_SECRET")
+
+FEEDBACK_KEY = None
+if os.environ.get("FEEDBACK_PUBLIC_KEY"):
+    try:
+        FEEDBACK_KEY = records.public_key(os.environ["FEEDBACK_PUBLIC_KEY"])
+    except ValueError:
+        print("Invalid FEEDBACK_PUBLIC_KEY. Feedback disabled.", file=sys.stderr)
 
 # Unsloth Studio: if UNSLOTH_PASSWORD is set, authenticate at startup to get a JWT,
 # then use it as the bearer token for the /v1/chat/completions endpoint.
@@ -91,14 +103,11 @@ def _llm_call(messages, llm_extra, use_fallback=False):
             result = json.loads(resp.read())
             return result["choices"][0]["message"]["content"], None, model
     except urllib.error.HTTPError as e:
-        try:
-            err_body = e.read().decode(errors="replace")
-            print(f"LLM API ({label}) error status={e.code} body={err_body[:500]}", file=sys.stderr)
-        except Exception:
-            print(f"LLM API ({label}) error status={e.code}", file=sys.stderr)
+        # Upstream errors can contain copies of the learner's messages.
+        print(f"LLM API ({label}) error status={e.code}", file=sys.stderr)
         return None, (e.code, "upstream error"), model
     except Exception as e:
-        print(f"LLM API ({label}) error: {type(e).__name__}: {e}", file=sys.stderr)
+        print(f"LLM API ({label}) error: {type(e).__name__}", file=sys.stderr)
         return None, (500, "upstream error"), model
 
 DATA_DIR = os.path.join(BASE_DIR, "data")
@@ -126,6 +135,7 @@ RATE_LIMITS = {
     "chat":     (60,  3600),   # 60/hour — LLM spend
     "event":    (600, 3600),   # 600/hour — analytics
     "register": (20,  3600),   # 20/hour — token mint
+    "key":      (300, 3600),   # verified once per page load
     "mutate":   (30,  3600),   # 30/hour — delete/export/feedback
 }
 RETENTION_DAYS = 90        # auto-delete inactive data after this many days
@@ -134,11 +144,8 @@ STATIC_ALLOWED_EXT = {
     ".html", ".css", ".js", ".mjs", ".map",
     ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp",
     ".woff", ".woff2", ".ttf", ".otf",
-    ".txt", ".json",
 }
-STATIC_DENIED_PREFIXES = ("data/", "deploy/", "__pycache__/", ".")
-STATIC_DENIED_SUFFIXES = (".env", ".pkl", ".py", ".jsonl", ".service", ".sh", ".sig")
-STATIC_DENIED_FILES = {"_users.json", ".env", ".env.example", ".token_secret"}
+STATIC_DIRS = {"lessons", "vendor"}
 
 _TRACK_RE = re.compile(r'/\*\s*@codeprobe-track\s*\n(.*?)\*/', re.DOTALL)
 
@@ -166,7 +173,7 @@ def _discover_tracks():
     track_tpl = os.path.join(BASE_DIR, "_track.html")
     landing_tpl = os.path.join(BASE_DIR, "_landing.html")
     with open(track_tpl) as f:
-        track_html = f.read()
+        track_html = f.read().replace("{{FEEDBACK_HIDDEN}}", "" if FEEDBACK_KEY else "hidden")
     with open(landing_tpl) as f:
         landing_html = f.read()
 
@@ -258,17 +265,24 @@ def mint_token():
     return secrets.token_urlsafe(32)
 
 
+def _token_hash(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _authorized(meta, token):
+    if not meta or not valid_token(token):
+        return False
+    # Legacy accounts are upgraded on the next registry write.
+    if "token" in meta:
+        return hmac.compare_digest(meta["token"], token)
+    return hmac.compare_digest(meta.get("token_hash", ""), _token_hash(token))
+
+
 def verify_token(uid, presented):
-    """Constant-time token check against the token stored in _users.json.
-    Returns True only if the uid has a stored token and it matches."""
     if not valid_uid(uid) or not valid_token(presented):
         return False
     with _lock:
-        users = load_users()
-        stored = (users.get(uid) or {}).get("token")
-    if not stored:
-        return False
-    return hmac.compare_digest(stored, presented)
+        return _authorized(load_users().get(uid), presented)
 
 
 def register_uid(uid):
@@ -278,15 +292,12 @@ def register_uid(uid):
         return None
     with _lock:
         users = load_users()
-        if uid in users and "token" in users[uid]:
-            return None  # already claimed
-        now = int(time.time() * 1000)
-        meta = users.get(uid, {"first_seen": now})
-        meta["token"] = mint_token()
-        meta.setdefault("first_seen", now)
-        users[uid] = meta
+        if uid in users or any(path.exists() for path in user_files(uid)):
+            return None
+        token = mint_token()
+        users[uid] = {"first_seen": int(time.time() * 1000), "token_hash": _token_hash(token)}
         save_users(users)
-        return meta["token"]
+        return token
 
 
 def check_rate(bucket, ip):
@@ -317,6 +328,8 @@ def validate_messages(messages):
     for i, m in enumerate(messages):
         if not isinstance(m, dict) or "role" not in m or "content" not in m:
             return "invalid message format"
+        if not isinstance(m["role"], str) or not isinstance(m["content"], str):
+            return "message role and content must be strings"
         if m["role"] not in allowed_roles:
             return f"invalid role: {m['role']}"
         if m["role"] == "system":
@@ -345,31 +358,89 @@ def get_real_ip(handler):
 
 
 def ensure_data_dir():
-    os.makedirs(DATA_DIR, exist_ok=True)
+    os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
+
+
+def user_paths(uid, kind):
+    stem = uid if kind == "events" else uid + "_chat"
+    return Path(DATA_DIR, stem + ".jsonl"), Path(DATA_DIR, stem + ".enc.jsonl")
+
+
+def user_files(uid):
+    return [path for kind in ("events", "chats") for path in user_paths(uid, kind)]
+
+
+def bind_key(uid, token, encoded, key):
+    """Pin the first authenticated key before migrating any legacy data."""
+    with _lock:
+        users = load_users()
+        meta = users.get(uid)
+        if not _authorized(meta, token):
+            return 403
+        if "public_key" in meta:
+            if meta["public_key"] != encoded:
+                return 409
+        else:
+            meta["public_key"] = encoded
+            save_users(users)
+        for kind in ("events", "chats"):
+            records.migrate(*user_paths(uid, kind), key, uid, kind)
+    return 200
+
+
+def saving_key(users, uid, token):
+    """Caller holds _lock. Never mix old plaintext and new encrypted logs."""
+    meta = users.get(uid)
+    if not _authorized(meta, token) or not meta.get("public_key"):
+        return None
+    if any(user_paths(uid, kind)[0].exists() for kind in ("events", "chats")):
+        return None
+    return records.public_key(meta["public_key"])
+
+
+def save_record(uid, token, kind, record):
+    # An LLM call may finish after deletion. Recheck ownership under the write lock.
+    with _lock:
+        users = load_users()
+        key = saving_key(users, uid, token)
+        if key is None:
+            return False
+        if "consent_ts" not in users[uid]:
+            users[uid]["consent_ts"] = int(time.time() * 1000)
+            save_users(users)
+        records.append(user_paths(uid, kind)[1], key, uid, kind, record)
+        return True
+
+
+def migrate_feedback():
+    legacy_feedback = Path(DATA_DIR, "_feedback.jsonl")
+    if legacy_feedback.exists():
+        if FEEDBACK_KEY:
+            records.migrate(legacy_feedback, Path(DATA_DIR, "_feedback.enc.jsonl"),
+                            FEEDBACK_KEY, "owner", "feedback")
+        else:
+            print("Legacy plaintext feedback remains. Configure FEEDBACK_PUBLIC_KEY to migrate it.",
+                  file=sys.stderr)
 
 
 def cleanup_expired_data():
-    """Delete user data files inactive for more than RETENTION_DAYS."""
+    """Delete both encrypted and unmigrated logs after inactivity."""
     if not os.path.exists(DATA_DIR):
         return
     cutoff = time.time() - (RETENTION_DAYS * 86400)
     with _lock:
         users = load_users()
         expired = []
-        for uid in list(users.keys()):
-            event_file = os.path.join(DATA_DIR, f"{uid}.jsonl")
-            chat_file = os.path.join(DATA_DIR, f"{uid}_chat.jsonl")
-            mtime = 0
-            has_files = False
-            for fpath in (event_file, chat_file):
-                if os.path.exists(fpath):
-                    has_files = True
-                    mtime = max(mtime, os.path.getmtime(fpath))
-            if not has_files or mtime < cutoff:
+        for uid, meta in users.items():
+            if not valid_uid(uid):
+                continue
+            paths = [path for path in user_files(uid) if path.exists()]
+            # Keep a newly bound identity even if no first event arrived yet.
+            default = meta.get("first_seen", 0) / 1000 if meta.get("public_key") else 0
+            if max((path.stat().st_mtime for path in paths), default=default) < cutoff:
                 expired.append(uid)
-                for fpath in (event_file, chat_file):
-                    if os.path.exists(fpath):
-                        os.remove(fpath)
+                for path in paths:
+                    path.unlink()
         for uid in expired:
             del users[uid]
         if expired:
@@ -396,32 +467,29 @@ def load_users():
 
 
 def save_users(users):
-    with open(USERS_FILE, "w") as f:
+    ensure_data_dir()
+    for meta in users.values():
+        if "token" in meta:
+            meta["token_hash"] = _token_hash(meta.pop("token"))
+    with records.atomic_write(USERS_FILE) as f:
         json.dump(users, f, indent=2)
 
 
 def _is_static_safe(rel_path):
-    """Allow-list gate for the static file fallthrough. rel_path is the request
-    path stripped of leading '/' and query string; must be a simple relative
-    path (no absolute, no '..', no backslash, no NUL)."""
+    # Apply the same URL decoding as SimpleHTTPRequestHandler before filtering.
+    rel_path = unquote(rel_path)
     if not rel_path:
-        return True  # index
-    if "\x00" in rel_path or "\\" in rel_path:
+        return True
+    if "\x00" in rel_path or "\\" in rel_path or "%" in rel_path:
         return False
-    if rel_path.startswith("/") or ".." in rel_path.split("/"):
+    parts = rel_path.split("/")
+    if any(not part or part.startswith(".") for part in parts):
         return False
-    lower = rel_path.lower()
-    if any(lower.startswith(p) for p in STATIC_DENIED_PREFIXES):
+    if len(parts) > 1 and parts[0] not in STATIC_DIRS:
         return False
-    basename = lower.rsplit("/", 1)[-1]
-    if basename in STATIC_DENIED_FILES or basename.startswith("."):
+    if parts[-1].startswith("_") or "#" in rel_path:
         return False
-    if any(lower.endswith(s) for s in STATIC_DENIED_SUFFIXES):
-        return False
-    ext = os.path.splitext(basename)[1]
-    if ext and ext not in STATIC_ALLOWED_EXT:
-        return False
-    return True
+    return os.path.splitext(parts[-1])[1].lower() in STATIC_ALLOWED_EXT
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
@@ -459,59 +527,36 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 return
             qs = self.path.split("?", 1)[1] if "?" in self.path else ""
             params = dict(p.split("=", 1) for p in qs.split("&") if "=" in p)
-            min_events = int(params.get("min_events", 0))
-            ensure_data_dir()
-            users = load_users()
-            # Count events per user
+            try:
+                min_events = int(params.get("min_events", 0))
+            except ValueError:
+                self._json_response(400, {"error": "invalid minimum"})
+                return
             result = []
-            for uid, meta in users.items():
-                event_file = os.path.join(DATA_DIR, f"{uid}.jsonl")
-                count = 0
-                last_ts = 0
-                if os.path.exists(event_file):
-                    with open(event_file) as f:
-                        for line in f:
-                            count += 1
-                            try:
-                                evt = json.loads(line)
-                                if evt.get("ts", 0) > last_ts:
-                                    last_ts = evt["ts"]
-                            except json.JSONDecodeError:
-                                pass
-                if count < min_events:
-                    continue
-                result.append({
-                    "uid": uid,
-                    "first_seen": meta.get("first_seen", 0),
-                    "consent_ts": meta.get("consent_ts", 0),
-                    "events": count,
-                    "last_ts": last_ts,
-                })
+            with _lock:
+                for uid, meta in load_users().items():
+                    if not valid_uid(uid):
+                        continue
+                    count = last_ts = 0
+                    for path in user_paths(uid, "events"):
+                        if path.exists():
+                            with path.open("rb") as events:
+                                count += sum(1 for line in events if line.strip())
+                            last_ts = max(last_ts, int(path.stat().st_mtime * 1000))
+                    if count >= min_events:
+                        result.append({
+                            "uid": uid, "first_seen": meta.get("first_seen", 0),
+                            "consent_ts": meta.get("consent_ts", 0),
+                            "events": count, "last_ts": last_ts,
+                        })
             result.sort(key=lambda u: u["last_ts"], reverse=True)
             self._json_response(200, result)
 
         elif self.path.startswith("/api/timeline"):
-            if not self._dashboard_ok():
-                self._json_response(403, {"error": "forbidden"})
-                return
-            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
-            params = dict(p.split("=", 1) for p in qs.split("&") if "=" in p)
-            uid = params.get("uid", "")
-            if not uid or not valid_uid(uid):
-                self._json_response(400, {"error": "valid uid required"})
-                return
-            event_file = os.path.join(DATA_DIR, f"{uid}.jsonl")
-            events = []
-            if os.path.exists(event_file):
-                with open(event_file) as f:
-                    for line in f:
-                        try:
-                            events.append(json.loads(line))
-                        except json.JSONDecodeError:
-                            pass
-            self._json_response(200, events)
+            # Retire this view for old clients too, including unmigrated accounts.
+            self._json_response(410, {"error": "learner timelines are private"})
 
-        elif self.path.startswith("/api/export"):
+        elif self.path == "/api/export":
             uid = self.headers.get("X-UID", "")
             token = self.headers.get("X-Token", "")
             if not verify_token(uid, token):
@@ -520,20 +565,17 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             if not check_rate("mutate", get_real_ip(self)):
                 self._json_response(429, {"error": "rate limit exceeded"})
                 return
-            ensure_data_dir()
-            result = {"uid": uid, "events": [], "chats": []}
-            event_file = os.path.join(DATA_DIR, f"{uid}.jsonl")
-            if os.path.exists(event_file):
-                with open(event_file) as f:
-                    for line in f:
-                        try: result["events"].append(json.loads(line))
-                        except json.JSONDecodeError: pass
-            chat_file = os.path.join(DATA_DIR, f"{uid}_chat.jsonl")
-            if os.path.exists(chat_file):
-                with open(chat_file) as f:
-                    for line in f:
-                        try: result["chats"].append(json.loads(line))
-                        except json.JSONDecodeError: pass
+            try:
+                with _lock:
+                    if not saving_key(load_users(), uid, token):
+                        self._json_response(409, {"error": "encryption key required"})
+                        return
+                    result = {"uid": uid}
+                    for kind in ("events", "chats"):
+                        result[kind] = records.read(user_paths(uid, kind)[1])
+            except (ValueError, OSError):
+                self._json_response(500, {"error": "could not read encrypted records"})
+                return
             self._json_response(200, result)
 
         elif self.path == "/privacy":
@@ -565,27 +607,50 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         elif valid_invite_path(self.path.split("?", 1)[0]):
             self._serve_html(_INVITE_PAGE)
 
-        else:
-            rel = self.path.split("?", 1)[0].lstrip("/")
-            if not _is_static_safe(rel):
-                self.send_error(404)
-                return
+        elif self._allow_static():
             super().do_GET()
 
+    def _allow_static(self):
+        rel = self.path.split("?", 1)[0][1:]
+        if not rel or not _is_static_safe(rel):
+            self.send_error(404)
+            return False
+        path = Path(self.translate_path(self.path))
+        root = Path(self.directory).resolve()
+        if not path.is_file() or path.resolve() != root / unquote(rel):
+            self.send_error(404)
+            return False
+        return True
+
+    def do_HEAD(self):
+        if self._allow_static():
+            super().do_HEAD()
+
     def do_POST(self):
-        length = int(self.headers.get("Content-Length", 0))
+        try:
+            self._post()
+        except (ValueError, OSError):
+            self._json_response(500, {"error": "could not save encrypted data"})
+
+    def _post(self):
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            if length < 0:
+                raise ValueError
+        except ValueError:
+            self.close_connection = True
+            self._json_response(400, {"error": "invalid content length"})
+            return
+        if length > MAX_BODY:
+            self.close_connection = True
+            self._json_response(413, {"error": "request too large"})
+            return
 
         ua = self.headers.get("User-Agent", "")
         if is_bot(ua):
             if length:
                 self.rfile.read(length)  # drain body for HTTP/1.1 keep-alive
             self._json_response(403, {"error": "forbidden"})
-            return
-
-        if length > MAX_BODY:
-            # Don't try to drain a huge body — just close the connection.
-            self.close_connection = True
-            self._json_response(413, {"error": "request too large"})
             return
 
         uid = self.headers.get("X-UID", "")
@@ -616,6 +681,26 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 self._json_response(403, {"error": "invalid token"})
                 return
 
+        if self.path == "/api/key":
+            body = self.rfile.read(length)
+            if not check_rate("key", get_real_ip(self)):
+                self._json_response(429, {"error": "rate limit exceeded"})
+                return
+            try:
+                request = json.loads(body)
+                if not isinstance(request, dict) or request.keys() != {"public_key"}:
+                    raise ValueError
+                key = records.public_key(request["public_key"])
+            except ValueError:
+                self._json_response(400, {"error": "invalid public key"})
+                return
+            status = bind_key(uid, token, request["public_key"], key)
+            if status == 200:
+                self._json_response(200, {"ok": True})
+            else:
+                self._json_response(status, {"error": "key or account mismatch"})
+            return
+
         if self.path == "/api/chat":
             if not check_rate("chat", get_real_ip(self)):
                 if length:
@@ -627,7 +712,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             except (json.JSONDecodeError, ValueError):
                 self._json_response(400, {"error": "invalid json"})
                 return
-            if "messages" not in body:
+            if not isinstance(body, dict) or "messages" not in body:
                 self._json_response(400, {"error": "messages required"})
                 return
             msg_err = validate_messages(body["messages"])
@@ -636,6 +721,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 return
 
             saving = self.headers.get("X-Mode", "") == "saving"
+
+            if saving:
+                with _lock:
+                    ready = saving_key(load_users(), uid, token) is not None
+                if not ready:
+                    self._json_response(409, {"error": "encryption key required"})
+                    return
 
             msgs = body["messages"]
             if UNSLOTH_PASSWORD and len(msgs) == 1 and msgs[0]["role"] == "system":
@@ -663,8 +755,6 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
             if needs_retry:
                 if saving:
-                    ensure_data_dir()
-                    chat_file = os.path.join(DATA_DIR, f"{uid}_chat.jsonl")
                     failed_record = {
                         "ts": int(time.time() * 1000),
                         "model": used_model,
@@ -673,20 +763,18 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                         "error": error_info[1] if error_info else None,
                         "failed": True,
                     }
-                    with _lock:
-                        with open(chat_file, "a") as cf:
-                            cf.write(json.dumps(failed_record) + "\n")
-
-                    event_file = os.path.join(DATA_DIR, f"{uid}.jsonl")
+                    if not save_record(uid, token, "chats", failed_record):
+                        self._json_response(409, {"error": "saving unavailable"})
+                        return
                     retry_evt = {
                         "type": "tutor_retry",
                         "ts": int(time.time() * 1000),
                         "reason": "error" if error_info else "too_short",
                         "original": reply,
                     }
-                    with _lock:
-                        with open(event_file, "a") as ef:
-                            ef.write(json.dumps(retry_evt) + "\n")
+                    if not save_record(uid, token, "events", retry_evt):
+                        self._json_response(409, {"error": "saving unavailable"})
+                        return
 
                 # Retry after 1s with trailing space on last message to avoid caching
                 time.sleep(1)
@@ -720,17 +808,15 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
             # Log final exchange to chat history (only in saving mode)
             if saving:
-                ensure_data_dir()
-                chat_file = os.path.join(DATA_DIR, f"{uid}_chat.jsonl")
                 chat_record = {
                     "ts": int(time.time() * 1000),
                     "model": used_model,
                     "messages": used_messages,
                     "reply": reply,
                 }
-                with _lock:
-                    with open(chat_file, "a") as cf:
-                        cf.write(json.dumps(chat_record) + "\n")
+                if not save_record(uid, token, "chats", chat_record):
+                    self._json_response(409, {"error": "saving unavailable"})
+                    return
             self._json_response(200, {"reply": reply})
 
         elif self.path == "/api/event":
@@ -749,28 +835,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             body = self.rfile.read(length) if length else b"{}"
             try:
                 evt_data = json.loads(body)
-            except (json.JSONDecodeError, ValueError):
+                if not isinstance(evt_data, dict):
+                    raise ValueError
+            except ValueError:
                 self._json_response(400, {"error": "invalid json"})
                 return
-            uid = self.headers.get("X-UID", "")
-
-            ensure_data_dir()
-
-            with _lock:
-                users = load_users()
-                now = int(time.time() * 1000)
-                if uid not in users:
-                    users[uid] = {"first_seen": now, "consent_ts": now}
-                    save_users(users)
-                elif "consent_ts" not in users[uid]:
-                    users[uid]["consent_ts"] = now
-                    save_users(users)
-
-            event_file = os.path.join(DATA_DIR, f"{uid}.jsonl")
-            with _lock:
-                with open(event_file, "a") as f:
-                    f.write(json.dumps(evt_data) + "\n")
-
+            if not save_record(uid, token, "events", evt_data):
+                self._json_response(409, {"error": "encryption key required"})
+                return
             self._json_response(200, {"ok": True})
 
         elif self.path == "/api/delete":
@@ -783,13 +855,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             ensure_data_dir()
             with _lock:
                 users = load_users()
-                if uid in users:
-                    del users[uid]
-                    save_users(users)
-                for suffix in ["", "_chat"]:
-                    fpath = os.path.join(DATA_DIR, f"{uid}{suffix}.jsonl")
-                    if os.path.exists(fpath):
-                        os.remove(fpath)
+                if not _authorized(users.get(uid), token):
+                    self._json_response(403, {"error": "forbidden"})
+                    return
+                for path in user_files(uid):
+                    path.unlink(missing_ok=True)
+                del users[uid]
+                save_users(users)
             self._json_response(200, {"ok": True})
 
         elif self.path == "/api/feedback":
@@ -804,22 +876,24 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             except (json.JSONDecodeError, ValueError):
                 self._json_response(400, {"error": "invalid json"})
                 return
-            text = data.get("text", "").strip()
+            if not isinstance(data, dict) or not isinstance(data.get("text"), str):
+                self._json_response(400, {"error": "text required"})
+                return
+            text = data["text"].strip()
             if not text:
                 self._json_response(400, {"error": "text required"})
                 return
             if len(text) > MAX_FEEDBACK_LEN:
                 self._json_response(413, {"error": "feedback too long"})
                 return
+            if FEEDBACK_KEY is None:
+                self._json_response(503, {"error": "feedback is disabled"})
+                return
             ensure_data_dir()
-            record = {
-                "ts": int(time.time() * 1000),
-                "text": text,
-                "lesson": data.get("lesson"),
-            }
+            record = {"ts": int(time.time() * 1000), "text": text, "lesson": data.get("lesson")}
             with _lock:
-                with open(os.path.join(DATA_DIR, "_feedback.jsonl"), "a") as f:
-                    f.write(json.dumps(record) + "\n")
+                records.append(Path(DATA_DIR, "_feedback.enc.jsonl"), FEEDBACK_KEY,
+                               "owner", "feedback", record)
             self._json_response(200, {"ok": True})
 
         else:
@@ -881,9 +955,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
 
     def log_message(self, fmt, *args):
-        first = str(args[0]) if args else ""
-        if "/api/" in first:
-            super().log_message(fmt, *args)
+        # Never log IPs, dashboard keys or query strings.
+        if getattr(self, "path", "").startswith("/api/") and len(args) >= 2:
+            print(f"{self.command} API {args[1]}", file=sys.stderr)
 
 
 if __name__ == "__main__":
@@ -905,6 +979,8 @@ if __name__ == "__main__":
     if LLM_FALLBACK_API_KEY:
         print(f"Fallback model: {LLM_FALLBACK_MODEL}")
         print(f"Fallback API: {LLM_FALLBACK_API_URL}")
+    ensure_data_dir()
+    migrate_feedback()
     schedule_cleanup()
     server = http.server.ThreadingHTTPServer(("", port), Handler)
     server.request_queue_size = 64

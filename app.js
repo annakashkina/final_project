@@ -2,90 +2,15 @@
 const _lessonsSrc = document.querySelector('meta[name="codeprobe-lessons"]')?.content || "./lessons.js";
 const { lessons, series } = await import(_lessonsSrc);
 
-// --- Privacy mode: ephemeral (default) / saving / paused ---
-function getPrivacyMode() {
-  const v = localStorage.getItem("codeprobe_privacy");
-  if (v === "saving" || v === "paused") return v;
-  return "ephemeral";
-}
-
-function isSaving() { return getPrivacyMode() === "saving"; }
-
-// --- User ID ---
-// Ephemeral: session-only UID in memory (never stored, new each page load)
-// Saving/paused: persistent UID in localStorage
-let _sessionUID = null;
-
-function getUID() {
-  const stored = localStorage.getItem("codeprobe_uid");
-  if (stored) return stored;
-  if (!_sessionUID) _sessionUID = crypto.randomUUID();
-  return _sessionUID;
-}
-
-// Server-issued random token — TOFU per UID. Stored in localStorage for
-// persistent users, in memory for ephemeral.
-let _memToken = null;
-
-function getToken() {
-  return localStorage.getItem("codeprobe_token") || _memToken;
-}
-
-function storeToken(tok) {
-  if (localStorage.getItem("codeprobe_uid")) {
-    localStorage.setItem("codeprobe_token", tok);
-  } else {
-    _memToken = tok;
-  }
-}
-
-async function ensureToken() {
-  let tok = getToken();
-  if (tok) return tok;
-  const resp = await fetch("/api/register", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "X-UID": getUID() },
-  });
-  if (!resp.ok) throw new Error("register failed: " + resp.status);
-  const data = await resp.json();
-  storeToken(data.token);
-  return data.token;
-}
-
-async function apiHeaders() {
-  const token = await ensureToken();
-  return {
-    "Content-Type": "application/json",
-    "X-UID": getUID(),
-    "X-Token": token,
-    "X-Mode": isSaving() ? "saving" : "private",
-  };
-}
-
-// Analytics — fire-and-forget, only when saving
-function track(type, data = {}) {
-  if (!isSaving()) return;
-  const body = JSON.stringify({ type, ...data, ts: Date.now() });
-  apiHeaders().then(h => fetch("/api/event", { method: "POST", headers: h, body })).catch(() => {});
-}
+import {
+  getPrivacyMode, apiHeaders, resetPrivateSession, enableSaving,
+  exportProgress, deleteProgress, sendFeedback, track,
+} from "./progress.js";
 
 // Escape text for safe insertion via innerHTML
 function escHTML(s) {
   return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;")
                   .replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-}
-
-// Identify: send page_load (only when saving, no more IP/UA matching)
-async function identify() {
-  if (!isSaving()) return;
-  try {
-    const h = await apiHeaders();
-    await fetch("/api/event", {
-      method: "POST",
-      headers: h,
-      body: JSON.stringify({ type: "page_load", ts: Date.now() }),
-    });
-  } catch {}
 }
 
 // Language names for prompt instruction
@@ -390,7 +315,11 @@ async function chat(messages) {
       const r = await fetch("/api/chat", { method: "POST", headers: h, body });
       if (r.ok) return (await r.json()).reply;
       lastErr = (await r.json().catch(() => ({}))).error || `Error ${r.status}`;
-      if (r.status === 403 && !isSaving()) { _memToken = null; Object.assign(h, await apiHeaders()); continue; }
+      if (r.status === 403 && getPrivacyMode() === "ephemeral") {
+        resetPrivateSession();
+        Object.assign(h, await apiHeaders());
+        continue;
+      }
       if (r.status < 500) break;
     } catch (e) {
       lastErr = e.message;
@@ -867,7 +796,8 @@ applyTheme(localStorage.getItem("codeprobe_theme") || "light");
 // Feedback modal
 const feedbackFormHTML = `
   <div style="font-weight:600;margin-bottom:8px">feedback</div>
-  <textarea id="feedback-text" rows="4" placeholder="What's hard? What's working? What's missing?" style="width:100%;resize:vertical;padding:8px;border-radius:4px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-family:inherit;font-size:13px"></textarea>
+  <p style="margin-bottom:8px">This message and the current lesson go to the site owner. Leave out personal details.</p>
+  <textarea id="feedback-text" maxlength="5000" rows="4" placeholder="What's hard? What's working? What's missing?" style="width:100%;resize:vertical;padding:8px;border-radius:4px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-family:inherit;font-size:13px"></textarea>
   <div style="display:flex;gap:6px;justify-content:flex-end;margin-top:10px">
     <button id="feedback-cancel" class="btn-secondary">cancel</button>
     <button id="feedback-send" class="btn-primary">send</button>
@@ -881,15 +811,18 @@ function openFeedback() {
   $("#feedback-cancel").addEventListener("click", () => {
     $("#feedback-modal").classList.add("hidden");
   });
-  $("#feedback-send").addEventListener("click", () => {
+  $("#feedback-send").addEventListener("click", async () => {
     const text = $("#feedback-text").value.trim();
     if (!text) return;
-    const fbData = { text, lesson: state.lesson?.id || null };
-    apiHeaders().then(h => fetch("/api/feedback", {
-      method: "POST", headers: h,
-      body: JSON.stringify(fbData),
-    })).catch(() => {});
-    track("feedback", fbData);  // also log in user timeline when saving
+    const send = $("#feedback-send");
+    send.disabled = true;
+    try {
+      await sendFeedback({ text, lesson: state.lesson?.id || null });
+    } catch {
+      send.disabled = false;
+      toast("Could not send feedback. Please try again.");
+      return;
+    }
     inner.style.transition = "all 0.25s ease";
     inner.innerHTML = `
       <div style="text-align:center;padding:24px 16px">
@@ -907,41 +840,32 @@ $("#feedback-modal").addEventListener("click", (e) => {
 });
 
 // --- Save my progress toggle ---
-function enableSaving() {
-  const uid = getUID(); // promotes session UID to persistent
-  localStorage.setItem("codeprobe_uid", uid);
-  localStorage.setItem("codeprobe_privacy", "saving");
-  identify();
-  renderSaveToggle();
-  renderHome();
-}
-
-function pauseSaving() {
-  localStorage.setItem("codeprobe_privacy", "paused");
-  renderSaveToggle();
-}
-
-function resumeSaving() {
-  localStorage.setItem("codeprobe_privacy", "saving");
-  identify();
-  renderSaveToggle();
-}
-
-function toggleSaving(on) {
-  const mode = getPrivacyMode();
-  if (on) {
-    if (mode === "ephemeral") enableSaving();
-    else resumeSaving();
-  } else {
-    pauseSaving();
+async function toggleSaving(on) {
+  const check = $("#save-check");
+  const warning = $("#save-warning");
+  warning.textContent = "";
+  check.disabled = true;
+  try {
+    if (on) {
+      await enableSaving();
+      track("page_load");
+      renderHome();
+    } else {
+      localStorage.setItem("codeprobe_privacy", "paused");
+    }
+  } catch {
+    warning.textContent = "Could not enable encrypted saving. Use the original browser with storage enabled on HTTPS or localhost.";
+  } finally {
+    check.disabled = false;
+    renderSaveToggle();
   }
 }
 
 async function exportData() {
+  const button = $("#export-btn");
+  button.disabled = true;
   try {
-    const h = await apiHeaders();
-    const r = await fetch("/api/export", { headers: h });
-    const data = await r.json();
+    const data = await exportProgress();
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -950,24 +874,25 @@ async function exportData() {
     a.click();
     URL.revokeObjectURL(url);
     toast("data exported");
-  } catch { toast("export failed"); }
+  } catch {
+    $("#save-warning").textContent = "Export failed. Use the original browser and check your connection. No file was downloaded.";
+  } finally {
+    button.disabled = false;
+  }
 }
 
 async function deleteEverything() {
   try {
-    const h = await apiHeaders();
-    await fetch("/api/delete", { method: "POST", headers: h });
-  } catch {}
-  localStorage.removeItem("codeprobe_uid");
-  localStorage.removeItem("codeprobe_token");
-  localStorage.removeItem("codeprobe_privacy");
-  localStorage.removeItem("codeprobe");
-  localStorage.removeItem("codeprobe_session");
-  _sessionUID = crypto.randomUUID();
-  _memToken = null;
+    await deleteProgress();
+  } catch {
+    $("#save-warning").textContent = "Deletion could not be confirmed. Please try again.";
+    return;
+  }
+  $("#save-warning").textContent = "";
+  renderChips();
   renderSaveToggle();
   renderHome();
-  toast("all data deleted");
+  toast("learning record deleted");
 }
 
 function renderSaveToggle() {
@@ -981,7 +906,7 @@ function renderSaveToggle() {
   } else {
     info.classList.remove("hidden");
     $("#save-status").textContent = mode === "saving"
-      ? "saving your learning record"
+      ? "saving encrypted progress"
       : "paused \u2014 not recording new activity";
   }
 }
@@ -989,7 +914,7 @@ function renderSaveToggle() {
 $("#save-check")?.addEventListener("change", (e) => toggleSaving(e.target.checked));
 $("#export-btn")?.addEventListener("click", exportData);
 $("#delete-btn")?.addEventListener("click", () => {
-  const msg = "Delete all your data from the server? Your progress, completions, and conversations will be lost permanently.";
+  const msg = "Delete your learning record from this browser and the server? Your key, progress and conversations will be lost permanently. Feedback already sent to the owner is separate.";
   if (confirm(msg)) deleteEverything();
 });
 
@@ -997,4 +922,4 @@ $("#delete-btn")?.addEventListener("click", () => {
 renderChips();
 renderSaveToggle();
 handleRoute();
-identify();
+track("page_load");

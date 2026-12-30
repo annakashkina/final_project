@@ -7,8 +7,9 @@ export, delete, dashboard), data retention, and security headers.
 Run:  python3 -m pytest test_serve.py -v
 """
 
-import hashlib
-import hmac as hmac_mod
+import base64
+import subprocess
+from pathlib import Path
 import http.client
 import json
 import os
@@ -19,19 +20,37 @@ import threading
 import time
 import unittest
 from http.server import ThreadingHTTPServer
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
-# Patch env before importing serve so it doesn't try to connect to LLM or
-# discover tracks from the real filesystem.
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+# Never use the developer's LLM or feedback settings.
+os.environ["CODEPROBE_NO_DOTENV"] = "1"
+os.environ["UNSLOTH_PASSWORD"] = ""
+os.environ["FEEDBACK_PUBLIC_KEY"] = ""
 os.environ["LLM_API_KEY"] = "test-key"
 os.environ["LLM_API_URL"] = "http://localhost:19999/v1/chat/completions"
 os.environ["LLM_MODEL"] = "test-model"
 os.environ["DASHBOARD_SECRET"] = "test-dashboard-secret"
 
 import serve
+from tools.read_feedback import read_feedback
 
-# Override DASHBOARD_SECRET in case serve.py loaded a .env file that set it
-serve.DASHBOARD_SECRET = "test-dashboard-secret"
+
+def spki(private):
+    der = private.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    return base64.b64encode(der).decode()
+
+
+def decrypt(private, row, uid, kind):
+    secret = private.decrypt(base64.b64decode(row["key"]), padding.OAEP(
+        mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
+    return json.loads(AESGCM(secret).decrypt(
+        base64.b64decode(row["iv"]), base64.b64decode(row["ciphertext"]),
+        f"codeprobe:v1:{uid}:{kind}".encode()))
 
 
 # ---------------------------------------------------------------------------
@@ -276,7 +295,9 @@ class TestTOFU(unittest.TestCase):
         tok = _register()
         users = serve.load_users()
         assert TEST_UID in users
-        assert users[TEST_UID]["token"] == tok
+        assert "token_hash" in users[TEST_UID]
+        assert tok not in Path(serve.USERS_FILE).read_text()
+        assert serve.verify_token(TEST_UID, tok)
         assert "first_seen" in users[TEST_UID]
 
 
@@ -378,14 +399,18 @@ class TestHTTPEndpoints(unittest.TestCase):
     def setUpClass(cls):
         cls._data_dir = _fresh_data_dir()
         cls.server, cls.port = _start_test_server()
+        cls.learner = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        cls.owner = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
     @classmethod
     def tearDownClass(cls):
         cls.server.shutdown()
+        cls.server.server_close()
         shutil.rmtree(cls._data_dir, ignore_errors=True)
 
     def setUp(self):
         _reset_rate_limits()
+        serve.FEEDBACK_KEY = self.owner.public_key()
         # Clean data dir between tests
         for f in os.listdir(serve.DATA_DIR):
             fp = os.path.join(serve.DATA_DIR, f)
@@ -407,6 +432,22 @@ class TestHTTPEndpoints(unittest.TestCase):
         conn.close()
         return resp.status, body
 
+    def _request(self, path, token, data=None, uid=TEST_UID, mode="saving"):
+        conn = self._conn()
+        headers = {"X-UID": uid, "X-Token": token, "X-Mode": mode,
+                   "Content-Type": "application/json"}
+        body = json.dumps(data) if data is not None else None
+        conn.request("GET" if data is None else "POST", path, body=body, headers=headers)
+        resp = conn.getresponse()
+        result = json.loads(resp.read())
+        conn.close()
+        return resp.status, result
+
+    def _bind(self, token, uid=TEST_UID, private=None):
+        status, result = self._request("/api/key", token,
+                                       {"public_key": spki(private or self.learner)}, uid)
+        assert status == 200, result
+
     # --- /api/register ---
 
     def test_register_success(self):
@@ -424,6 +465,90 @@ class TestHTTPEndpoints(unittest.TestCase):
     def test_register_invalid_uid(self):
         status, body = self._register_via_http("bad-uid")
         assert status == 400
+
+    def test_key_binding_requires_auth_and_cannot_be_replaced(self):
+        token = _register()
+        data = {"public_key": spki(self.learner)}
+        assert self._request("/api/key", serve.mint_token(), data)[0] == 403
+        private_bytes = self.learner.private_bytes(
+            serialization.Encoding.DER, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+        for value in (None, {}, "not base64", "YWJj", base64.b64encode(private_bytes).decode()):
+            assert self._request("/api/key", token, {"public_key": value})[0] == 400
+        assert self._request("/api/key", token, {**data, "private_key": "never"})[0] == 400
+        assert "public_key" not in serve.load_users()[TEST_UID]
+        self._bind(token)
+        assert self._request("/api/key", token, {"public_key": spki(self.owner)})[0] == 409
+        assert serve.load_users()[TEST_UID]["public_key"] == spki(self.learner)
+
+    def test_no_plaintext_fallback_or_unnecessary_llm_call(self):
+        token = _register()
+        body = {"messages": [{"role": "user", "content": "sensitive"}]}
+        with patch.object(serve, "_llm_call", return_value=("ok", None, "mock")) as llm:
+            assert self._request("/api/event", token, {"text": "private"})[0] == 409
+            assert self._request("/api/chat", token, body)[0] == 409
+            llm.assert_not_called()
+            body["expect_short"] = True
+            assert self._request("/api/chat", token, body, mode="private")[0] == 200
+        assert not list(Path(serve.DATA_DIR).glob("*.jsonl"))
+        assert "sensitive" not in Path(serve.USERS_FILE).read_text()
+
+    def test_chat_retry_every_record_encrypted(self):
+        token = _register()
+        self._bind(token)
+        body = {"messages": [{"role": "user", "content": "secret lesson " * 3000}]}
+        final = "secret reply " * 30
+        replies = [("secret first", None, "a"), (final, None, "b")]
+        with patch.object(serve, "_llm_call", side_effect=replies), patch.object(serve.time, "sleep"):
+            assert self._request("/api/chat", token, body) == (200, {"reply": final})
+        for path in Path(serve.DATA_DIR).iterdir():
+            assert "secret" not in path.read_text()
+        status, result = self._request("/api/export", token)
+        assert status == 200 and "secret" not in str(result)
+        first, second = [decrypt(self.learner, row, TEST_UID, "chats") for row in result["chats"]]
+        assert first["failed"] and first["messages"] == body["messages"]
+        assert second["reply"] == final
+        event = decrypt(self.learner, result["events"][0], TEST_UID, "events")
+        assert event["type"] == "tutor_retry" and event["original"] == "secret first"
+        assert self._request("/api/delete", token, {})[0] == 200
+        assert not serve.save_record(TEST_UID, token, "chats", first)
+        assert not list(Path(serve.DATA_DIR).glob("*.jsonl"))
+
+    def test_encrypted_retention(self):
+        token = _register()
+        self._bind(token)
+        assert self._request("/api/event", token, {"text": "old"})[0] == 200
+        path = serve.user_paths(TEST_UID, "events")[1]
+        os.utime(path, (1, 1))
+        serve.cleanup_expired_data()
+        assert not path.exists()
+        assert TEST_UID not in serve.load_users()
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node.js")
+    def test_browser_export_authenticates_records(self):
+        token = _register()
+        self._bind(token)
+        event = {"text": "private answer 🌿" * 1000}
+        assert self._request("/api/event", token, event)[0] == 200
+        status, result = self._request("/api/export", token)
+        assert status == 200
+        private = self.learner.private_bytes(
+            serialization.Encoding.DER, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+        fixture = {"data": result, "event": event, "testKey": base64.b64encode(private).decode()}
+        script = Path(__file__).with_name("export.mjs")
+        subprocess.run(["node", str(script)], input=json.dumps(fixture), text=True,
+                       check=True, timeout=15)
+
+    def test_static_only_serves_public_assets(self):
+        for path in ("token", "data", "data/_users.json", "d%61ta/private.json",
+                     "%2eenv", "analysis/assessment_metrics.json", "private.pem", ".git/config"):
+            assert not serve._is_static_safe(path)
+        for method in ("GET", "HEAD"):
+            conn = self._conn()
+            conn.request(method, "/%2eenv")
+            response = conn.getresponse()
+            assert response.status == 404
+            response.read()
+            conn.close()
 
     # --- /api/chat ---
 
@@ -518,26 +643,18 @@ class TestHTTPEndpoints(unittest.TestCase):
     # --- /api/event ---
 
     def test_event_saving_mode(self):
-        _, reg = self._register_via_http()
-        conn = self._conn()
-        payload = json.dumps({"type": "page_load", "ts": 12345})
-        conn.request("POST", "/api/event", body=payload, headers={
-            "Content-Type": "application/json",
-            "X-UID": TEST_UID,
-            "X-Token": reg["token"],
-            "X-Mode": "saving",
-            "Content-Length": str(len(payload)),
-        })
-        resp = conn.getresponse()
-        body = json.loads(resp.read())
-        assert resp.status == 200
-        assert body.get("ok")
-        event_file = os.path.join(serve.DATA_DIR, f"{TEST_UID}.jsonl")
-        assert os.path.exists(event_file)
-        with open(event_file) as f:
-            line = json.loads(f.readline())
-        assert line["type"] == "page_load"
-        conn.close()
+        token = _register()
+        self._bind(token)
+        event = {"type": "page_load", "ts": 12345, "answer": "very secret answer"}
+        for _ in range(2):
+            assert self._request("/api/event", token, event) == (200, {"ok": True})
+        path = Path(serve.DATA_DIR, f"{TEST_UID}.enc.jsonl")
+        assert "very secret answer" not in path.read_text()
+        first, second = map(json.loads, path.read_text().splitlines())
+        assert first["ciphertext"] != second["ciphertext"]
+        assert first["key"] != second["key"]
+        assert decrypt(self.learner, first, TEST_UID, "events") == event
+        assert not Path(serve.DATA_DIR, f"{TEST_UID}.jsonl").exists()
 
     def test_event_ephemeral_mode(self):
         _, reg = self._register_via_http()
@@ -555,6 +672,7 @@ class TestHTTPEndpoints(unittest.TestCase):
         assert resp.status == 200
         event_file = os.path.join(serve.DATA_DIR, f"{TEST_UID}.jsonl")
         assert not os.path.exists(event_file)
+        assert not list(Path(serve.DATA_DIR).glob("*.jsonl"))
         conn.close()
 
     # --- /api/feedback ---
@@ -573,14 +691,24 @@ class TestHTTPEndpoints(unittest.TestCase):
         body = json.loads(resp.read())
         assert resp.status == 200
         assert body.get("ok")
-        fb_file = os.path.join(serve.DATA_DIR, "_feedback.jsonl")
-        assert os.path.exists(fb_file)
-        with open(fb_file) as f:
-            record = json.loads(f.readline())
+        path = Path(serve.DATA_DIR, "_feedback.enc.jsonl")
+        assert "Great lesson!" not in path.read_text()
+        assert TEST_UID not in path.read_text()
+        row = json.loads(path.read_text())
+        record = read_feedback(self.owner, row)
         assert record["text"] == "Great lesson!"
         assert record["lesson"] == "c-pointers"
         assert "ts" in record
+        with self.assertRaises(ValueError):
+            read_feedback(self.learner, row)
         conn.close()
+
+    def test_feedback_disabled_without_owner_key(self):
+        serve.FEEDBACK_KEY = None
+        status, _ = self._request("/api/feedback", _register(), {"text": "private feedback"})
+        assert status == 503
+        assert not list(Path(serve.DATA_DIR).glob("*.jsonl"))
+        assert b'id="proto-banner" hidden' in serve._discover_tracks()["/default"]
 
     def test_feedback_empty_text(self):
         _, reg = self._register_via_http()
@@ -616,6 +744,7 @@ class TestHTTPEndpoints(unittest.TestCase):
 
     def test_export_empty(self):
         _, reg = self._register_via_http()
+        self._bind(reg["token"])
         conn = self._conn()
         conn.request("GET", "/api/export", headers={
             "X-UID": TEST_UID,
@@ -629,25 +758,37 @@ class TestHTTPEndpoints(unittest.TestCase):
         assert body["chats"] == []
         conn.close()
 
-    def test_export_with_data(self):
-        _, reg = self._register_via_http()
-        # Write some event data
-        serve.ensure_data_dir()
-        event_file = os.path.join(serve.DATA_DIR, f"{TEST_UID}.jsonl")
-        with open(event_file, "w") as f:
-            f.write(json.dumps({"type": "test", "ts": 100}) + "\n")
-            f.write(json.dumps({"type": "test2", "ts": 200}) + "\n")
+    def test_export_migrates_legacy_data_on_authenticated_binding(self):
+        token = serve.mint_token()
+        Path(serve.USERS_FILE).write_text(json.dumps({TEST_UID: {"token": token, "first_seen": 1}}))
+        event, encrypted = serve.user_paths(TEST_UID, "events")
+        chat, encrypted_chat = serve.user_paths(TEST_UID, "chats")
+        event.write_text('{"type":"secret event"}\n{"type":"next"}\n')
+        chat.write_text('{"reply":"secret chat"}\n')
+        stamp = int(time.time()) - 50000
+        os.utime(event, (stamp, stamp))
+        assert self._request("/api/export", token)[0] == 409
+        self._bind(token)
+        self._bind(token)
+        assert token not in Path(serve.USERS_FILE).read_text()
+        assert not event.exists() and not chat.exists()
+        assert encrypted.stat().st_mtime == stamp
+        status, result = self._request("/api/export", token)
+        assert status == 200
+        assert "secret" not in json.dumps(result)
+        assert len(result["events"]) == 2
+        assert decrypt(self.learner, result["events"][0], TEST_UID, "events")["type"] == "secret event"
+        assert decrypt(self.learner, result["chats"][0], TEST_UID, "chats")["reply"] == "secret chat"
 
-        conn = self._conn()
-        conn.request("GET", "/api/export", headers={
-            "X-UID": TEST_UID,
-            "X-Token": reg["token"],
-        })
-        resp = conn.getresponse()
-        body = json.loads(resp.read())
-        assert resp.status == 200
-        assert len(body["events"]) == 2
-        conn.close()
+    def test_failed_migration_preserves_source_and_blocks_writes(self):
+        token = _register()
+        source, target = serve.user_paths(TEST_UID, "events")
+        source.write_text('{"type":"first"}\nbroken\n')
+        assert self._request("/api/key", token, {"public_key": spki(self.learner)})[0] == 500
+        assert "broken" in source.read_text()
+        assert not target.exists()
+        assert self._request("/api/event", token, {"type": "new"})[0] == 409
+        assert self._request("/api/export", token)[0] == 409
 
     def test_export_no_auth(self):
         conn = self._conn()
@@ -716,37 +857,18 @@ class TestHTTPEndpoints(unittest.TestCase):
 
     # --- /api/timeline (dashboard) ---
 
-    def test_timeline_no_secret(self):
-        conn = self._conn()
-        conn.request("GET", f"/api/timeline?uid={TEST_UID}")
-        resp = conn.getresponse()
-        resp.read()
-        assert resp.status == 403
-        conn.close()
-
-    def test_timeline_invalid_uid(self):
-        conn = self._conn()
-        conn.request("GET", f"/api/timeline?uid=bad&key={DASHBOARD_SECRET}")
-        resp = conn.getresponse()
-        resp.read()
-        assert resp.status == 400
-        conn.close()
-
-    def test_timeline_with_data(self):
-        self._register_via_http()
-        serve.ensure_data_dir()
-        event_file = os.path.join(serve.DATA_DIR, f"{TEST_UID}.jsonl")
-        with open(event_file, "w") as f:
-            f.write(json.dumps({"type": "lesson_open", "ts": 123}) + "\n")
-
-        conn = self._conn()
-        conn.request("GET", f"/api/timeline?uid={TEST_UID}&key={DASHBOARD_SECRET}")
-        resp = conn.getresponse()
-        body = json.loads(resp.read())
-        assert resp.status == 200
-        assert len(body) == 1
-        assert body[0]["type"] == "lesson_open"
-        conn.close()
+    def test_dashboard_never_discloses_legacy_content(self):
+        _register()
+        path = Path(serve.DATA_DIR, f"{TEST_UID}.jsonl")
+        path.write_text('{"type":"lesson_open", "text":"private", "ts":123}\n')
+        for suffix in ("", f"&key={DASHBOARD_SECRET}"):
+            status, result = self._request(f"/api/timeline?uid={TEST_UID}{suffix}", "")
+            assert status == 410
+            assert "lesson_open" not in str(result)
+        status, users = self._request(f"/api/users?key={DASHBOARD_SECRET}", "")
+        assert status == 200
+        assert users[0]["events"] == 1
+        assert set(users[0]) == {"uid", "first_seen", "consent_ts", "events", "last_ts"}
 
     # --- Security headers ---
 
@@ -971,6 +1093,7 @@ class TestHTTPEndpoints(unittest.TestCase):
         status, reg = self._register_via_http(uid)
         assert status == 200
         token = reg["token"]
+        self._bind(token, uid)
 
         # 2. Send a few events in saving mode
         for evt_type in ["page_load", "lesson_open", "lesson_complete"]:
@@ -1020,14 +1143,11 @@ class TestHTTPEndpoints(unittest.TestCase):
         assert any(u["uid"] == uid for u in users)
         conn.close()
 
-        # 6. Verify timeline has events
-        conn = self._conn()
-        conn.request("GET", f"/api/timeline?uid={uid}&key={DASHBOARD_SECRET}")
-        resp = conn.getresponse()
-        events = json.loads(resp.read())
-        assert resp.status == 200
-        assert len(events) == 3
-        conn.close()
+        # 6. The dashboard has no access to activity details.
+        assert users[0]["events"] == 3
+        assert "page_load" not in str(users)
+        assert "public_key" not in str(users)
+        assert self._request(f"/api/timeline?uid={uid}&key={DASHBOARD_SECRET}", "")[0] == 410
 
         # 7. Delete everything
         conn = self._conn()
@@ -1042,7 +1162,8 @@ class TestHTTPEndpoints(unittest.TestCase):
         conn.close()
 
         # 8. Verify data is gone
-        assert not os.path.exists(os.path.join(serve.DATA_DIR, f"{uid}.jsonl"))
+        assert not list(Path(serve.DATA_DIR).glob(f"{uid}*"))
+        assert Path(serve.DATA_DIR, "_feedback.enc.jsonl").exists()
         users = serve.load_users()
         assert uid not in users
 
@@ -1054,6 +1175,8 @@ class TestHTTPEndpoints(unittest.TestCase):
         _, reg_a = self._register_via_http(uid_a)
         _, reg_b = self._register_via_http(uid_b)
 
+        self._bind(reg_a["token"], uid_a)
+        self._bind(reg_b["token"], uid_b, self.owner)
         # A cannot use B's token
         conn = self._conn()
         conn.request("GET", "/api/export", headers={
@@ -1079,6 +1202,7 @@ class TestHTTPEndpoints(unittest.TestCase):
         resp.read()
         conn.close()
 
+        assert resp.status == 200
         # B's export should have no events
         conn = self._conn()
         conn.request("GET", "/api/export", headers={

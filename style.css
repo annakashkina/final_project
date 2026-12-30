@@ -187,14 +187,6 @@ body {
 .card-badge.done { background: #5cb85c22; color: var(--green); border: 1px solid var(--green); }
 .card-badge.revisit { background: #4a9eff15; color: var(--accent); border: 1px solid var(--accent); }
 
-.proto-footer {
-  text-align: center;
-  color: var(--dim);
-  font-size: 12px;
-  font-style: italic;
-  margin-top: 24px;
-}
-
 /* Lesson Layout */
 .lesson-layout {
   display: grid;
@@ -688,8 +680,18 @@ body {
 
 .save-label input:checked + span { color: var(--green); }
 
+.save-note, #save-warning {
+  max-width: 42em;
+  font-size: 12px;
+  text-align: center;
+}
+.save-note { color: var(--dim); }
+#save-warning { color: var(--red); }
+
 .save-info {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   align-items: center;
   gap: 10px;
   font-size: 11px;

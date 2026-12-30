@@ -57,7 +57,7 @@
 </head>
 <body>
   <h1>whoami</h1>
-  <div class="subtitle">Your local identifiers &mdash; share with support to diagnose issues</div>
+  <div class="subtitle">Share only your UID with support. Keep your token private. Anyone with it could delete your record.</div>
 
   <div class="field">
     <label for="uid">UID</label>
@@ -70,7 +70,7 @@
   <div class="field">
     <label for="token">Token</label>
     <div class="row">
-      <input type="text" id="token" readonly>
+      <input type="password" id="token" readonly>
       <button id="copy-token" data-target="token">Copy</button>
     </div>
   </div>
@@ -78,7 +78,7 @@
   <div class="field">
     <label for="pair">UID + Token (combined)</label>
     <div class="row">
-      <input type="text" id="pair" readonly>
+      <input type="password" id="pair" readonly>
       <button id="copy-pair" data-target="pair">Copy</button>
     </div>
   </div>

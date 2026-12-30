@@ -27,47 +27,30 @@
   <h1>Privacy</h1>
   <div class="subtitle">codeprobe &mdash; university final project</div>
 
-  <h2>By default, nothing is stored</h2>
-  <p>When you use codeprobe without enabling "save my progress", your learning is completely private. No data is stored on the server or in your browser. Conversations with the AI tutor are processed in real time and not recorded.</p>
+  <h2>Learning without saving</h2>
+  <p>Saving is off by default. You can use the tutor without saving lessons or chats on our server. For API requests we register a random ID and keep a token hash and registration time. An ID without saved records or a key is removed at the next daily cleanup. Your browser can remember preferences such as theme and language.</p>
 
-  <h2>When you enable saving</h2>
-  <p>If you toggle "save my progress" (which you can revoke at any time), we store:</p>
-  <ul>
-    <li>A random identifier (not your name, email, or any personal info)</li>
-    <li>Which lessons you completed and when</li>
-    <li>Your conversations with the AI tutor (questions and answers)</li>
-    <li>Your learning choices (mode, language, questions asked)</li>
-    <li>A timestamp of when you gave consent</li>
-  </ul>
-  <p>Saving is opt-in and based on your consent. You can withdraw it at any time by toggling saving off.</p>
+  <h2>When you turn saving on</h2>
+  <p>We save your learning activity, including lesson choices, questions, answers, tutor exchanges and retries. If you use an invite, quiz or assessment, your record can also include the invite code, responses and scores. You can pause saving from any track page.</p>
+  <p>Your browser creates a key pair. It sends the public key to the server so the server can encrypt each record before writing it to disk. Your private key stays in this browser. The dashboard can show a random ID, activity counts and dates, including when you enabled saving. It cannot open saved conversations or answers.</p>
+  <p>Anyone using your browser profile may see your progress. The browser keeps local copies of progress, quiz results and unfinished sessions to let you resume. These local copies and downloaded exports are readable on your device.</p>
 
-  <h2>What we never collect</h2>
+  <h2>Keep access to your record</h2>
+  <p><strong>Export before clearing site data or switching browsers.</strong> We cannot recover your private key. On a <a href="/default">track page</a>, use the controls beside “save my progress” to manage your record.</p>
   <ul>
-    <li>Your name, email, or any account information</li>
-    <li>Your IP address or geographic location</li>
-    <li>Your browser or device information</li>
-    <li>Cookies or third-party trackers</li>
+    <li><strong>Pause</strong> stops new server records. You can resume later. Local progress may still change.</li>
+    <li><strong>Export JSON</strong> decrypts server records in this browser and downloads a readable copy. Keep the file private.</li>
+    <li><strong>Delete all</strong> removes your server learning record, local key and saved progress in this browser. It cannot remove files you downloaded or feedback already sent to the owner.</li>
   </ul>
 
-  <h2>AI provider</h2>
-  <p>Conversations are sent to <a href="https://groq.com/privacy-policy" target="_blank">Groq</a> (United States) for AI tutoring. These requests are anonymous &mdash; they contain only the lesson code and your messages, with no identifying information. Groq operates under <a href="https://console.groq.com/docs/legal/customer-data-processing-addendum" target="_blank">EU Standard Contractual Clauses</a> for cross-border data transfers. Zero data retention is enabled &mdash; Groq does not store inputs or outputs.</p>
+  <h2>Live tutoring</h2>
+  <p>The server and configured AI provider process messages and lesson code to generate a reply, even when saving is off. The provider may process data outside your country. Its own data policies apply. Avoid including personal details, passwords or confidential code.</p>
 
-  <h2>Security and rate limiting</h2>
-  <p>To protect the service from abuse, your IP address is processed in server memory for rate limiting. IP addresses are never written to disk, logged, or shared &mdash; they are held in memory only and cleared when the server restarts.</p>
+  <h2>Feedback for the site owner</h2>
+  <p>If feedback is enabled and you choose to send it, we encrypt your message, current lesson and submission time to the site owner’s separate public key. The owner can read it. Feedback is stored without your learner ID in a separate inbox until the owner removes it.</p>
 
-  <h2>Data retention</h2>
-  <p>If you enable saving, your data is kept for up to 90 days after your last activity. After that, it is automatically deleted. You can also delete your data at any time using the controls on the home page.</p>
-
-  <h2>Where data is stored</h2>
-  <p>Data is stored on a server in the European Economic Area (Netherlands). It is not shared with any third parties beyond the AI provider described above.</p>
-
-  <h2>Your rights</h2>
-  <ul>
-    <li><strong>Pause</strong> &mdash; toggle saving off at any time; recording stops immediately</li>
-    <li><strong>Resume</strong> &mdash; toggle saving back on without losing your existing record</li>
-    <li><strong>Export</strong> &mdash; download all your stored data as a JSON file</li>
-    <li><strong>Delete</strong> &mdash; permanently remove all your data from the server</li>
-  </ul>
-  <p>All controls are on the home page. No account or login needed. If you believe your data rights have not been respected, you can contact your local <a href="https://edpb.europa.eu/about-edpb/about-edpb/members_en" target="_blank">data protection authority</a>.</p>
+  <h2>Retention and older records</h2>
+  <p>Daily cleanup removes server learning records after 90 days of inactivity. Records saved before encryption was introduced may still be in plaintext until this browser next sets up encryption during saving or export, or until deletion or expiry. Your browser’s local data lasts until you remove it.</p>
+  <p>The server uses IP addresses in memory for rate limiting. We use no advertising cookies or third-party trackers. If you believe your data rights have not been respected, you can contact your local <a href="https://edpb.europa.eu/about-edpb/about-edpb/members_en">data protection authority</a>.</p>
 </body>
 </html>

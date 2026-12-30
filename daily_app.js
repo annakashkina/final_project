@@ -12,7 +12,7 @@ const DEFAULT_TRACK = "rust";
 
 const trackId = (location.hash.slice(1) || DEFAULT_TRACK).toLowerCase();
 if (!TRACK_MODULES[trackId]) {
-  document.body.innerHTML = `<div style="padding:40px;text-align:center;color:var(--dim)">Unknown track: <code>${trackId}</code></div>`;
+  document.body.textContent = `Unknown track: ${trackId}`;
   throw new Error(`unknown track ${trackId}`);
 }
 const trackMod = await TRACK_MODULES[trackId]();
@@ -57,59 +57,7 @@ function pickForDate(date) {
   });
 }
 
-// --- Privacy / auth (mirrored from app.js for standalone use) ---
-let _sessionUID = null;
-function getUID() {
-  const stored = localStorage.getItem("codeprobe_uid");
-  if (stored) return stored;
-  if (!_sessionUID) _sessionUID = crypto.randomUUID();
-  return _sessionUID;
-}
-let _memToken = null;
-let _tokenPromise = null;
-function getToken() { return localStorage.getItem("codeprobe_token") || _memToken; }
-function storeToken(tok) {
-  if (localStorage.getItem("codeprobe_uid")) localStorage.setItem("codeprobe_token", tok);
-  else _memToken = tok;
-}
-async function ensureToken() {
-  let tok = getToken();
-  if (tok) return tok;
-  if (!_tokenPromise) {
-    _tokenPromise = (async () => {
-      const resp = await fetch("/api/register", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-UID": getUID() },
-      });
-      if (!resp.ok) throw new Error("register failed");
-      const data = await resp.json();
-      storeToken(data.token);
-      return data.token;
-    })().finally(() => { _tokenPromise = null; });
-  }
-  return _tokenPromise;
-}
-async function apiHeaders() {
-  const token = await ensureToken();
-  return {
-    "Content-Type": "application/json",
-    "X-UID": getUID(),
-    "X-Token": token,
-    "X-Mode": "saving",
-  };
-}
-function track(type, data = {}) {
-  const body = JSON.stringify({ type, ...data, ts: Date.now() });
-  apiHeaders().then(h => fetch("/api/event", { method: "POST", headers: h, body })).catch(() => {});
-}
-function enableSaving() {
-  const uid = getUID();
-  localStorage.setItem("codeprobe_uid", uid);
-  localStorage.setItem("codeprobe_privacy", "saving");
-}
-function hasConsented() {
-  return localStorage.getItem("codeprobe_privacy") === "saving";
-}
+import { apiHeaders, enableSaving, isSaving, track } from "./progress.js";
 
 // --- LLM grading ---
 async function gradeAnswer(language, code, question, answer) {
@@ -143,7 +91,7 @@ FEEDBACK: [one brief encouraging sentence]`,
     headers: h,
     body: JSON.stringify({ messages, expect_short: true }),
   });
-  if (!resp.ok) return { score: null, feedback: "Grading unavailable; your answer was recorded.", raw: null };
+  if (!resp.ok) return { score: null, feedback: "Grading unavailable. Your answer is saved locally.", raw: null };
   const data = await resp.json();
   const raw = data.reply || "";
   const scoreMatch = raw.match(/SCORE:\s*(\d)/);
@@ -226,7 +174,7 @@ function showIntro() {
   showOnly("intro-screen");
   $("#daily-title").textContent = TRACK_META.title;
   $("#intro-heading").textContent = TRACK_META.title;
-  const consented = hasConsented();
+  const consented = isSaving();
   const consentRow = $(".study-label");
   if (consented) {
     consentRow.style.display = "none";
@@ -238,11 +186,20 @@ function showIntro() {
     $("#consent-start").disabled = true;
     check.addEventListener("change", () => { $("#consent-start").disabled = !check.checked; });
   }
-  $("#consent-start").addEventListener("click", startToday, { once: true });
+  $("#consent-start").addEventListener("click", startToday);
 }
 
-function startToday() {
-  enableSaving();
+async function startToday() {
+  $("#consent-start").disabled = true;
+  try {
+    await enableSaving();
+  } catch {
+    $("#save-warning").textContent = "Could not enable encrypted saving. Check your connection and browser storage.";
+    $("#consent-start").disabled = false;
+    return;
+  }
+  const saved = loadToday();
+  if (saved) return resumeToday(saved);
   state.questions = pickForDate(state.date);
   state.index = 0;
   state.answers = [];
@@ -330,7 +287,7 @@ $("#q-submit").addEventListener("click", async () => {
   try {
     result = await gradeAnswer(TRACK_META.language || "plaintext", q.code, q.question, answer);
   } catch {
-    result = { score: null, feedback: "Grading unavailable; your answer was recorded.", raw: null };
+    result = { score: null, feedback: "Grading unavailable. Your answer is saved locally.", raw: null };
   }
 
   const answerRecord = {
@@ -541,9 +498,9 @@ function bootstrap() {
     return;
   }
   const inProgress = loadToday();
-  if (inProgress) {
+  if (inProgress && isSaving()) {
     state.date = today;
-    resumeToday(inProgress);
+    startToday();
     return;
   }
   showIntro();

@@ -6,3 +6,8 @@ token
 
 # ML pipeline: generated corpora and feature CSVs are excluded (regenerable)
 ml/data/
+
+.DS_Store
+.venv/
+*.pem
+*.key

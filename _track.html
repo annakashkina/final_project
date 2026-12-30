@@ -6,7 +6,7 @@
   <meta name="codeprobe-lessons" content="{{LESSONS_SRC}}">
   <title>{{TITLE}}</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="style.css?v=9">
+  <link rel="stylesheet" href="style.css?v=10">
   <link id="hljs-light" rel="stylesheet"
         href="vendor/highlight.js/styles/github.min.css">
   <link id="hljs-dark" rel="stylesheet" disabled
@@ -19,16 +19,10 @@
 </head>
 <body>
 
-  <div id="proto-banner" style="cursor:pointer">what can be improved?</div>
+  <div id="proto-banner" {{FEEDBACK_HIDDEN}} style="cursor:pointer">what can be improved?</div>
 
   <div id="feedback-modal" class="hidden" style="position:fixed;inset:0;z-index:300;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.45)">
     <div style="background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:20px;width:min(420px,90vw);box-shadow:0 8px 32px rgba(0,0,0,0.3)">
-      <div style="font-weight:600;margin-bottom:8px">feedback</div>
-      <textarea id="feedback-text" rows="4" placeholder="What's working? What's confusing? What's missing?" style="width:100%;resize:vertical;padding:8px;border-radius:4px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-family:inherit;font-size:13px"></textarea>
-      <div style="display:flex;gap:6px;justify-content:flex-end;margin-top:10px">
-        <button id="feedback-cancel" class="btn-secondary">cancel</button>
-        <button id="feedback-send" class="btn-primary">send</button>
-      </div>
     </div>
   </div>
 
@@ -52,18 +46,20 @@
         <input type="checkbox" id="save-check">
         <span>save my progress</span>
       </label>
-      <a href="/privacy" target="_blank" class="text-btn privacy-link">privacy</a>
+      <span class="save-note">Only this browser can decrypt your server record. Export before clearing site data.
+        <a href="/privacy" target="_blank" class="text-btn privacy-link">privacy</a>
+      </span>
+      <span id="save-warning" role="alert"></span>
       <div id="save-info" class="save-info hidden">
         <span id="save-status"></span>
         <span class="save-actions">
-          <button id="export-btn" class="text-btn">export</button>
+          <button id="export-btn" class="text-btn" title="Download a readable JSON file">export JSON</button>
           <button id="delete-btn" class="text-btn delete-btn">delete all</button>
         </span>
       </div>
     </div>
 
     <div id="lesson-grid" class="grid"></div>
-    <p class="proto-footer">what's missing?</p>
   </main>
 
   <!-- Lesson -->
@@ -160,6 +156,6 @@
   </main>
 
   <div id="toast" class="toast hidden"></div>
-  <script type="module" src="app.js?v=15"></script>
+  <script type="module" src="app.js?v=16"></script>
 </body>
 </html>

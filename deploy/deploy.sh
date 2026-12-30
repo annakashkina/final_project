@@ -25,7 +25,11 @@ fi
 
 echo "==> Uploading to $SERVER"
 ssh root@"$SERVER" "mkdir -p /opt/codeprobe"
-rsync -az --exclude='.git' --exclude='data/' "$PROTO_DIR"/ root@"$SERVER":/opt/codeprobe/
+rsync -az \
+    --exclude='.git' --exclude='data/' --exclude='.env' \
+    --exclude='token' --exclude='*.pem' --exclude='*.key' --exclude='tools/' \
+    --exclude='.venv/' --exclude='__pycache__/' --exclude='.DS_Store' \
+    "$PROTO_DIR"/ root@"$SERVER":/opt/codeprobe/
 scp "$PROTO_DIR"/.env root@"$SERVER":/opt/codeprobe/.env
 
 echo "==> Running setup on server"
